@@ -2,7 +2,7 @@ type bowtie.Case
   = Case Text RootSchema Registry [TestInstance]
 
 type bowtie.Cmd
-  = RunCmd Json Case
+  = RunCmd Json Text Case
   | StartCmd
   | StopCmd
   | DialectCmd
@@ -46,12 +46,27 @@ bowtie.handleCmd = cases
   StartCmd -> Some responseStart
   StopCmd -> None
   DialectCmd -> Some responseKO
-  RunCmd seq case ->
-    (catch do
-      results = runTestCase case
-      Json.object [("seq", seq), ("results", results)])
-      |> Either.fold toErrored Function.id
-      |> Some
+  RunCmd seq output case ->
+    match output with
+      "flag" ->
+        (catch do
+          results = runTestCase case
+          Json.object [("seq", seq), ("results", results)])
+          |> Either.fold toErrored Function.id
+          |> Some
+      "annotations" ->
+        (catch do
+          results = runAnnotationsTestCase case
+          Json.object [("seq", seq), ("results", results)])
+          |> Either.fold toErrored Function.id
+          |> Some
+      _ ->
+        Some
+          <| Json.object
+            [ ("seq", seq)
+            , ("skipped", Json.boolean true)
+            , ("message", Json.text ("Unsupported output format: " Text.++ output))
+            ]
 
 bowtie.main : '{IO, Exception} ()
 bowtie.main = do
@@ -115,23 +130,80 @@ bowtie.RunCmdDecoder : '{Decoder} Cmd
 bowtie.RunCmdDecoder = do
   use object at!
   seq = at! "seq" Decoder.value
+  output =
+    match atOr "output" (do None) (Decoder.orNull Decoder.text) () with
+      Some value -> value
+      None       -> "flag"
   case = at! "case" CaseDecoder
-  RunCmd seq case
+  RunCmd seq output case
+
+bowtie.annotationKeyword : Pointer -> Optional Text
+bowtie.annotationKeyword = cases
+  Pointer.Pointer ts ->
+    match List.last ts with
+      Some (Token.Name kw) -> Some kw
+      _                    -> None
+
+bowtie.annotationToJson : Annotation -> Optional Json
+bowtie.annotationToJson = cases
+  Annotation (Location (KeywordLocation relative absolute) instancePtr) data ->
+    use Text ++
+    match annotationKeyword relative with
+      Some kw ->
+        baseFields =
+          [ ("keyword", Json.text kw)
+          , ("instanceLocation", Json.text (Pointer.toText instancePtr))
+          , ("keywordLocation", Json.text ("#" ++ Pointer.toText relative))
+          , ("annotation", data)
+          ]
+        fields =
+          match absolute with
+            Some uriId ->
+              baseFields
+                List.++ [("absoluteKeywordLocation", Json.text (UriId.toText uriId))]
+            None -> baseFields
+        Some (Json.object fields)
+      None -> None
+
+bowtie.runCaseWith : Case -> (Json ->{Exception, Resolver} Json) ->{Exception} Json
+bowtie.runCaseWith tcase validateFn =
+  match tcase with
+    Case _ schema registry instances ->
+      withRegistry registry do
+        withMetaSchemas do
+          withRootSchema schema do
+            instances
+              |> List.map (cases TestInstance _ i -> validateFn i)
+              |> Json.array
 
 bowtie.runTestCase : Case ->{Exception} Json
-bowtie.runTestCase = cases
-  Case _ schema registry instances ->
-    withRegistry registry do
-      withMetaSchemas do
-        withRootSchema schema do
-          use List map
-          validate instance =
-            validateInitial validFlag initial instance |> oFlag
-          instances
-            |> (map cases TestInstance _ i -> i)
-            |> map validate
-            |> map (flag -> Json.object [("valid", Json.boolean flag)])
-            |> Json.array
+bowtie.runTestCase tcase =
+  validate instance =
+    valid = validateInitial validFlag initial instance |> oFlag
+    Json.object [("valid", Json.boolean valid)]
+  runCaseWith tcase validate
+
+bowtie.runAnnotationsTestCase : Case ->{Exception} Json
+bowtie.runAnnotationsTestCase tcase =
+  validate instance =
+    match validateInitial validBasic initial instance with
+      Basic (BasicOutput true units) ->
+        annotations =
+          units
+            |> List.filterMap (cases
+              Valid a -> annotationToJson a
+              _       -> None)
+        Json.object
+          [ ("valid", Json.boolean true)
+          , ("annotations", Json.array annotations)
+          ]
+      Basic (BasicOutput false _) ->
+        Json.object
+          [ ("valid", Json.boolean false)
+          , ("annotations", Json.array [])
+          ]
+      _ -> bug "unexpected output"
+  runCaseWith tcase validate
 
 bowtie.toErrored : Failure -> Json
 bowtie.toErrored = cases
